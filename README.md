@@ -31,12 +31,17 @@ sshd-lint ./sshd_config --format json > report.json
   login attempts and user or group restrictions.
 - **Forwarding** — port forwarding, agent forwarding, X11 and tunnels.
 - **Cryptography** — explicit ciphers, MACs, key exchange and signature algorithms.
-- **Logging and sessions** — log levels, idle timeouts and session limits.
+- **Logging and sessions** — log levels, client keepalives and session limits.
 - **Configuration errors** — unreadable includes, unrecognized values and
   duplicate settings that sshd would ignore.
 
 A classical-only `KexAlgorithms` list or removal of all known hybrid defaults
-triggers MEDIUM. The linter cannot tell what a client actually negotiated.
+triggers MEDIUM. Use `--openssh-version` to check removals against the target's
+upstream defaults. For example, `KexAlgorithms -sntrup*` removes the only
+hybrid default in 8.9–9.8. Starting in 9.9, ML-KEM remains available.
+Without a version, the check considers all known hybrid defaults. The linter
+cannot tell what a client actually negotiated.
+
 Enabling `ssh-rsa` signatures (RSA/SHA-1) triggers HIGH. Existing RSA keys
 can still use `rsa-sha2-256` or `rsa-sha2-512`.
 
@@ -59,6 +64,10 @@ If a finding has no line number, check whether it refers to a default value.
 
 For most directives, the first value in a given scope wins. If changing a
 setting has no effect, check for an earlier assignment in an included file.
+`--openssh-version` also accounts for the switch from last to first value
+for `MaxStartups` (10.1), `IPQoS` (10.3) and `FingerprintHash` (10.7).
+Without a version, these three use the older last-value behavior.
+
 A finding under `Match User deploy` applies to that block. The linter shows
 the condition but doesn't evaluate it for a specific connection.
 

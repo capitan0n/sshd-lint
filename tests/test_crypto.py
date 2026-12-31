@@ -5,13 +5,13 @@ from pathlib import Path
 from sshd_lint import RuleEngine, Severity, SshdConfigParser
 
 
-def lint(config):
+def lint(config, version=None):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "sshd_config"
         path.write_text(config + "\n")
         parser = SshdConfigParser(path, path.parent)
         parser.parse()
-        return [f for f in RuleEngine(parser).run()
+        return [f for f in RuleEngine(parser, version).run()
                 if f.directive.lower().endswith(("algorithms", "keytypes"))
                 and f.severity in (Severity.MEDIUM, Severity.HIGH)]
 
@@ -37,6 +37,24 @@ class CryptoTests(unittest.TestCase):
         for value in ("+curve25519-sha256", "^curve25519-sha256", "-sntrup*"):
             self.assertFalse(lint("KexAlgorithms " + value))
 
+    def test_removal_uses_target_defaults(self):
+        removal = "KexAlgorithms -sntrup761x25519-sha512@openssh.com"
+        for version in ("8.9", "9.6p1", "9.8"):
+            with self.subTest(version=version):
+                self.assertEqual([f.severity for f in lint(removal, version)],
+                                 [Severity.MEDIUM])
+        for version in ("9.9", "10.7p2", None):
+            with self.subTest(version=version):
+                self.assertFalse(lint("KexAlgorithms -sntrup*", version))
+                self.assertTrue(lint("KexAlgorithms -sntrup*,mlkem*", version))
+        self.assertFalse(lint("KexAlgorithms -sntrup*,mlkem*", "8.8"))
+
+    def test_removal_preserves_hybrid(self):
+        for patterns in ("SNTRUP*,MLKEM*", "sntrup*,mlkem*,!mlkem*",
+                         "sntrup*,mlkem*,!sntrup761x25519-sha512"):
+            with self.subTest(patterns=patterns):
+                self.assertFalse(lint("KexAlgorithms -" + patterns, "10.0"))
+
     def test_sha1(self):
         for key in ("HostKeyAlgorithms", "PubkeyAcceptedKeyTypes",
                     "HostbasedAcceptedKeyTypes", "CASignatureAlgorithms"):
@@ -57,6 +75,20 @@ class CryptoTests(unittest.TestCase):
     def test_match(self):
         findings = lint("Match User legacy\n PubkeyAcceptedAlgorithms +ssh-rsa")
         self.assertEqual([(f.line, f.match_scope) for f in findings], [(2, "User legacy")])
+
+    def test_match_first_wins_across_aliases(self):
+        findings = lint("Match User alice\n"
+                        " PubkeyAcceptedKeyTypes rsa-sha2-256\n"
+                        " PubkeyAcceptedAlgorithms +ssh-rsa\n"
+                        "Match User bob\n"
+                        " PubkeyAcceptedAlgorithms +ssh-rsa")
+        self.assertEqual([(f.line, f.match_scope) for f in findings], [(5, "User bob")])
+
+    def test_match_all_wins_only_over_later_matches(self):
+        findings = lint("Match User alice\n CASignatureAlgorithms +ssh-rsa\n"
+                        "Match all\n CASignatureAlgorithms rsa-sha2-256\n"
+                        "Match User bob\n CASignatureAlgorithms +ssh-rsa")
+        self.assertEqual([(f.line, f.match_scope) for f in findings], [(2, "User alice")])
 
     def test_first_wins(self):
         findings = lint("PubkeyAcceptedKeyTypes rsa-sha2-256\n"

@@ -8,6 +8,8 @@ Run from the repository root with the standard library only:
 """
 
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,7 +24,8 @@ from sshd_lint import (
 )
 
 
-def _lint(data: bytes, extra: "dict[str, bytes] | None" = None) -> list:
+def _lint(data: bytes, extra: "dict[str, bytes] | None" = None, *,
+          version: str | None = None) -> list:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         for name, content in (extra or {}).items():
@@ -32,7 +35,7 @@ def _lint(data: bytes, extra: "dict[str, bytes] | None" = None) -> list:
         cfg.write_bytes(data.replace(b"@ROOT@", str(root).encode()))
         parser = SshdConfigParser(cfg, root)
         parser.parse()
-        return RuleEngine(parser).run()
+        return RuleEngine(parser, version).run()
 
 
 def _root_login(findings: list) -> list:
@@ -91,6 +94,27 @@ class NoPhantomFindings(unittest.TestCase):
 
 class MatchScopeAcrossIncludes(unittest.TestCase):
     """Match state as sshd -T (OpenSSH 9.6) reports it."""
+
+    def test_included_first_value_shadows_later_match_assignment(self):
+        findings = _lint(
+            b"PasswordAuthentication no\nMatch User alice\n"
+            b"    Include @ROOT@/in.conf\n    PasswordAuthentication yes\n"
+            b"Match User bob\n    PasswordAuthentication yes\n",
+            {"in.conf": b"PasswordAuthentication no\n"},
+        )
+        self.assertEqual([(f.line, f.match_scope) for f in findings
+                          if f.directive == "PasswordAuthentication"], [(6, "User bob")])
+
+    def test_identical_inner_matches_have_different_parents(self):
+        findings = _lint(
+            b"PasswordAuthentication no\nMatch User alice\n Include @ROOT@/a.conf\n"
+            b"Match User bob\n Include @ROOT@/b.conf\n",
+            {"a.conf": b"Match User *\n PasswordAuthentication no\n",
+             "b.conf": b"Match User *\n PasswordAuthentication yes\n"},
+        )
+        self.assertEqual([f.match_scope for f in findings
+                          if f.directive == "PasswordAuthentication"],
+                         ["(User bob) AND (User *)"])
 
     def test_match_in_included_file_ends_with_it(self):
         # servconf.c restores the parent's Match state after an Include.
@@ -162,6 +186,35 @@ class IncludeExpansion(unittest.TestCase):
 
 
 class RuleValues(unittest.TestCase):
+    def test_oversized_time_is_reported(self):
+        for value in (b"9" * 5000, b"2147483647s1m", b"4000w"):
+            findings = _lint(b"LoginGraceTime " + value + b"\n")
+            self.assertTrue(any(f.directive == "LoginGraceTime" and "NOT checked" in f.message
+                                for f in findings))
+
+    def test_invalid_version_is_a_usage_error(self):
+        for version in ("9.6typo", "9.", "10.1p"):
+            result = subprocess.run(
+                [sys.executable, "-m", "sshd_lint", "--format=json",
+                 "--openssh-version", version, "missing.conf"],
+                capture_output=True,
+            )
+            self.assertEqual(result.returncode, 64, result.stderr)
+            self.assertFalse(result.stdout)
+
+    def test_versioned_duplicate_precedence(self):
+        config = (b"MaxStartups 10:30:60\nMaxStartups 10:30:1000\n"
+                  b"IPQoS af21 af11\nIPQoS cs0 cs1\n"
+                  b"FingerprintHash sha512\nFingerprintHash sha256\n")
+        for version, ignored in (("10.0", [1, 3, 5]), ("10.1", [2, 3, 5]),
+                                 ("10.3", [2, 4, 5]), ("10.7p2", [2, 4, 6])):
+            with self.subTest(version=version):
+                findings = _lint(config, version=version)
+                self.assertEqual([f.line for f in findings if "Duplicate" in f.message],
+                                 ignored)
+                self.assertEqual([f.line for f in findings if "very high" in f.message],
+                                 [2] if version == "10.0" else [])
+
     def test_wildcard_host_key_algorithms(self):
         for line in (b"HostKeyAlgorithms ssh-*\n",
                      b"PubkeyAcceptedAlgorithms +ssh-rsa*\n"):

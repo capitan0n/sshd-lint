@@ -10,7 +10,7 @@ Three oracle families:
   INVARIANTS   Properties that must hold for ANY input:
                - exit code is always in the documented set
                - no Python traceback ever reaches stderr
-               - --json always emits parseable JSON with a stable shape
+               - --format=json always emits parseable JSON with a stable shape
                - identical input produces byte-identical output (determinism)
                - each run completes inside a wall-clock budget
 
@@ -519,23 +519,27 @@ class SshdOracle:
         except Exception:
             return None
 
-    def _base_args(self) -> list[str]:
+    def _base_args(self, mode: str) -> list[str]:
         args = [self.sshd]
         if self.hostkey:
             # Command-line -o is parsed first and sshd is first-wins, so this
             # overrides any HostKey in the config under test.
             args += ["-o", f"HostKey={self.hostkey}"]
-        # -C is required for -T to evaluate Match blocks.
-        args += ["-C", "user=fuzz,host=localhost,addr=127.0.0.1"]
-        return args
+        # Only -T accepts a connection context. With -t, -C rejects
+        # every input before sshd even reads the configuration.
+        if mode == "-T":
+            args += ["-C", "user=fuzz,host=localhost,addr=127.0.0.1"]
+        return args + [mode, "-f"]
 
     def _probe_vocabulary(self, workdir: str) -> set[str]:
         """Directive universe, from a dump of sshd's own defaults."""
         empty = os.path.join(workdir, "empty.conf")
         with open(empty, "w") as fh:
             fh.write("")
+        if self.check(empty, 30)[0] is not True:
+            return set()
         try:
-            proc = subprocess.run(self._base_args() + ["-T", "-f", empty],
+            proc = subprocess.run(self._base_args("-T") + [empty],
                                   capture_output=True, timeout=30)
         except Exception:
             return set()
@@ -556,7 +560,7 @@ class SshdOracle:
     def check(self, cfg_path: str, timeout: float):
         """Return (verdict, stderr) where verdict is True/False/None."""
         try:
-            proc = subprocess.run(self._base_args() + ["-t", "-f", cfg_path],
+            proc = subprocess.run(self._base_args("-t") + [cfg_path],
                                   capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             return None, b"sshd timed out"
@@ -569,7 +573,7 @@ class SshdOracle:
     def dump(self, cfg_path: str, timeout: float) -> dict[str, list[str]] | None:
         """Normalised `sshd -T` output, or None if the config was rejected."""
         try:
-            proc = subprocess.run(self._base_args() + ["-T", "-f", cfg_path],
+            proc = subprocess.run(self._base_args("-T") + [cfg_path],
                                   capture_output=True, timeout=timeout)
         except Exception:
             return None
@@ -618,7 +622,7 @@ def oracle_invariants(res: Result, res2: Result, timeout: float):
 
 
 def oracle_json(res: Result):
-    """--json output must always be parseable and structurally stable."""
+    """--format=json output must always be parseable and structurally stable."""
     if res.code in OPERATIONAL_ERROR_CODES:
         return None                       # refused to analyse; no JSON expected
     if not res.stdout.strip():
@@ -796,12 +800,13 @@ def main() -> int:
               f"({len(sshd.vocabulary)} known directives)")
     else:
         print("sshd oracle : disabled "
-              "(binary unavailable or -T probe failed)")
+              "(binary unavailable or -t/-T probe failed)")
     print()
 
     failures = 0
     inconclusive = 0
     diff_checked = 0
+    accepted = 0
     slowest = 0.0
     t0 = time.monotonic()
 
@@ -842,6 +847,7 @@ def main() -> int:
                     oracle_diff_vocabulary(doc, case, sshd.vocabulary,
                                            os.path.basename(cfg))
                     if verdict:
+                        accepted += 1
                         oracle_adapter(case, cfg, sshd.dump(cfg, args.timeout))
 
         except Failure as f:
@@ -864,7 +870,7 @@ def main() -> int:
     print(f"elapsed        : {elapsed:.1f}s")
     print(f"slowest run    : {slowest:.2f}s")
     if sshd.available:
-        print(f"differential   : {diff_checked} compared, "
+        print(f"differential   : {diff_checked} compared, {accepted} accepted, "
               f"{inconclusive} inconclusive")
     print(f"failures       : {failures}")
     print("RESULT         : " + ("PASS" if failures == 0 else "FAIL"))

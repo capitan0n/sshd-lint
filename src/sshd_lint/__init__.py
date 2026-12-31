@@ -35,6 +35,7 @@ import re
 import sys
 from dataclasses import dataclass, field
 from enum import Enum
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Optional
 
@@ -112,9 +113,19 @@ CUMULATIVE_DIRECTIVES = {
     "denygroups",
 }
 
-# servconf.c assigns these on every occurrence, without the usual first-wins
-# check, so the LAST one is what sshd uses. Verified with `sshd -T`.
-LAST_WINS_DIRECTIVES = {"fingerprinthash", "ipqos", "maxstartups"}
+# Older releases assigned these on every occurrence. Keep that baseline
+# unless the target is at or beyond the upstream switch to first-wins.
+FIRST_WINS_SINCE = {
+    "maxstartups": (10, 1),
+    "ipqos": (10, 3),
+    "fingerprinthash": (10, 7),
+}
+
+
+def _last_wins(key: str, version: Optional[tuple[int, int]]) -> bool:
+    since = FIRST_WINS_SINCE.get(key)
+    return since is not None and (version is None or version < since)
+
 
 # Keywords allowed inside a Match block (SSHCFG_ALL in servconf.c, OpenSSH
 # 9.6), by canonical name. sshd re-reads the config for every connection and
@@ -483,6 +494,10 @@ class SshdConfigParser:
                     self._in_match, self._match_condition = self._match_base
                     self._after_match_all = not self._in_match
                 else:
+                    # The same inner Match in two drop-ins can have different
+                    # effects when the Include lines have different scopes.
+                    if self._match_base[0]:
+                        condition = f"({self._match_base[1]}) AND ({condition})"
                     self._in_match        = True
                     self._match_condition = condition
                 continue
@@ -602,12 +617,14 @@ class SshdConfigParser:
     # Query helpers
     # ------------------------------------------------------------------
 
-    def get_global(self, key: str) -> Optional[ParsedDirective]:
+    def get_global(
+        self, key: str, version: Optional[tuple[int, int]] = None,
+    ) -> Optional[ParsedDirective]:
         """Return the global (non-Match) directive sshd actually uses.
 
         Normally the FIRST global occurrence wins (CUMULATIVE_DIRECTIVES are
         handled separately by callers), with two exceptions sshd -T confirms:
-          - LAST_WINS_DIRECTIVES keep their last occurrence;
+          - some older releases keep the last occurrence (see _last_wins);
           - for a keyword allowed in a Match block, a line after 'Match all'
             is re-applied to every connection and overrides any global line,
             so the first such line wins over the ones before 'Match all'.
@@ -618,7 +635,7 @@ class SshdConfigParser:
             return None
         if k in MATCH_DIRECTIVES:
             found = [d for d in found if d.after_match_all] or found
-        return found[-1] if k in LAST_WINS_DIRECTIVES else found[0]
+        return found[-1] if _last_wins(k, version) else found[0]
 
     def get_global_all(self, key: str) -> list[ParsedDirective]:
         """Return ALL global occurrences of a directive (for duplicate detection)."""
@@ -629,7 +646,27 @@ class SshdConfigParser:
         """Return all directives (global + Match) with the given key."""
         return list(self._by_key.get(_canonical_key(key), ()))
 
-    def get_shadowed_globals(self) -> list[tuple[ParsedDirective, ParsedDirective]]:
+    def effective_assignments(self, key: str) -> list[ParsedDirective]:
+        """Global value and possible Match overrides for a first-wins option."""
+        active = self.get_global(key)
+        result = [active] if active else []
+        if _canonical_key(key) not in MATCH_DIRECTIVES:
+            return result
+
+        # On the per-connection pass, the first value for an identical
+        # condition wins. A value under Match all covers every later block.
+        seen: set[str] = set()
+        for d in self.get_all(key):
+            if d.after_match_all:
+                break
+            if d.in_match and d.match_condition not in seen:
+                seen.add(d.match_condition)
+                result.append(d)
+        return result
+
+    def get_shadowed_globals(
+        self, version: Optional[tuple[int, int]] = None,
+    ) -> list[tuple[ParsedDirective, ParsedDirective]]:
         """Return (winner, shadowed) pairs for duplicate global directives.
 
         sshd silently ignores every global occurrence of a directive except
@@ -649,7 +686,7 @@ class SshdConfigParser:
             if k in CUMULATIVE_DIRECTIVES:
                 continue
             if k not in winners:
-                winners[k] = self.get_global(k)
+                winners[k] = self.get_global(k, version)
             winner = winners[k]
             if winner is not None and d is not winner:
                 shadowed.append((winner, d))
@@ -770,9 +807,11 @@ CLASSICAL_KEX = WEAK_KEX | {
     "diffie-hellman-group14-sha256", "diffie-hellman-group16-sha512",
     "diffie-hellman-group18-sha512", "diffie-hellman-group-exchange-sha256",
 }
+# First upstream server release to include each name in the default list.
 HYBRID_DEFAULTS = {
-    "mlkem768x25519-sha256", "sntrup761x25519-sha512",
-    "sntrup761x25519-sha512@openssh.com",
+    "sntrup761x25519-sha512@openssh.com": (8, 9),
+    "sntrup761x25519-sha512": (9, 9),
+    "mlkem768x25519-sha256": (9, 9),
 }
 
 # Ports that offer near-zero obscurity benefit for SSH: they appear in every
@@ -786,7 +825,7 @@ COMMONLY_SCANNED_ALT_PORTS = {2222, 22222, 2022, 22022, 222, 2200}
 # bare number means seconds. "600", "10m" and "5m600s" are all valid and all
 # accepted by sshd for LoginGraceTime / ClientAliveInterval.
 _TIME_UNITS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
-_TIME_TOKEN_RE = re.compile(r'(\d+)([smhdwSMHDW]?)')
+_TIME_TOKEN_RE = re.compile(r'([0-9]+)([smhdwSMHDW]?)')
 
 
 def _parse_time(value: str) -> Optional[int]:
@@ -805,7 +844,14 @@ def _parse_time(value: str) -> Optional[int]:
         if m.start() != pos:      # unexpected characters between tokens
             return None
         unit = m.group(2).lower()
-        total += int(m.group(1)) * _TIME_UNITS[unit]
+        # OpenSSH's convtime returns a signed int. Bound the conversion
+        # before int() so oversized config values cannot raise ValueError.
+        digits = m.group(1).lstrip("0")
+        if len(digits) > 10:
+            return None
+        total += int(digits or "0") * _TIME_UNITS[unit]
+        if total > 2**31 - 1:
+            return None
         pos = m.end()
     if pos != len(v):             # trailing junk
         return None
@@ -818,7 +864,7 @@ def _version_tuple(value: str) -> Optional[tuple[int, int]]:
     Deliberately NOT float(): float('8.10') < float('8.9') is True, which
     would silently invert every version comparison from OpenSSH 8.10 onward.
     """
-    m = re.match(r'^\s*(\d+)(?:\.(\d+))?', value)
+    m = re.fullmatch(r'([0-9]{1,3})(?:\.([0-9]{1,3})(?:p[0-9]+)?)?', value.strip())
     if not m:
         return None
     return (int(m.group(1)), int(m.group(2) or 0))
@@ -844,29 +890,25 @@ def _parse_algorithm_directive(value: str) -> tuple[str, set[str]]:
         mode, rest = prefix_modes[v[0]], v[1:]
     else:
         mode, rest = "replace", v
-    algorithms = {a.strip().lower() for a in rest.split(',') if a.strip()}
+    algorithms = {a.strip() for a in rest.split(',') if a.strip()}
     return mode, algorithms
 
 
-def _weak_algorithms(configured: set[str], weak: set[str]) -> set[str]:
-    """Entries of `configured` that name, or as a pattern select, a weak one.
+def _algorithm_matches(name: str, pattern: str) -> bool:
+    # OpenSSH supports * and ? only. Keep '[' literal and preserve case.
+    return fnmatchcase(name, pattern.replace("[", "[[]"))
 
-    HostKeyAlgorithms and PubkeyAcceptedAlgorithms accept '*' and '?'
-    wildcards, which sshd expands against every algorithm it supports, so
-    'ssh-*' or '+ssh-rsa*' enables ssh-rsa without spelling it out. Ciphers,
-    MACs and KexAlgorithms reject wildcards, so exact matching is enough there.
-    """
-    found = set()
-    for a in configured:
-        if "*" in a or "?" in a:
-            rx = re.compile(
-                re.escape(a).replace(r"\*", ".*").replace(r"\?", ".")
-            )
-            if any(rx.fullmatch(w) for w in weak):
-                found.add(a)
-        elif a in weak:
-            found.add(a)
-    return found
+
+def _removes_hybrids(patterns: set[str], version: Optional[tuple[int, int]]) -> bool:
+    defaults = [name for name, since in HYBRID_DEFAULTS.items()
+                if version is None or version >= since]
+    # A negated pattern exempts matching names from the removal list.
+    for name in defaults:
+        if any(_algorithm_matches(name, p[1:]) for p in patterns if p.startswith("!")):
+            return False
+        if not any(_algorithm_matches(name, p) for p in patterns):
+            return False
+    return bool(defaults)
 
 
 # ---------------------------------------------------------------------------
@@ -893,21 +935,17 @@ class RuleEngine:
         self.openssh_version = openssh_version
         self.findings:       list[Finding] = []
         self.defaults        = dict(OPENSSH_DEFAULTS)
+        self._version = _version_tuple(openssh_version) if openssh_version else None
         self._apply_version_defaults()
 
     def _apply_version_defaults(self):
         """Adjust baseline defaults for the target OpenSSH version."""
-        if not self.openssh_version:
-            return
-        version = _version_tuple(self.openssh_version)
-        if version is None:
-            return
         # Before 7.0, PermitRootLogin defaulted to 'yes'
-        if version < (7, 0):
+        if self._version is not None and self._version < (7, 0):
             self.defaults["permitrootlogin"] = "yes"
 
     def _get_directive(self, key: str) -> Optional[ParsedDirective]:
-        return self.parser.get_global(key)
+        return self.parser.get_global(key, self._version)
 
     def _get_directive_any(self, *keys: str) -> tuple[str, Optional[ParsedDirective]]:
         """Return (matched_key, directive) for the first key that is set.
@@ -1540,9 +1578,9 @@ class RuleEngine:
                 "Ciphers", d.value,
                 f"Weak/deprecated cipher(s) configured: {', '.join(sorted(found_weak))}.",
                 (
-                    "CBC-mode ciphers (BEAST, Lucky13) and RC4 (statistical "
-                    "biases) are cryptographically broken. Use only CTR or "
-                    "AEAD modes: chacha20-poly1305, aes*-gcm, aes*-ctr."
+                    "Avoid legacy CBC and RC4 ciphers. Prefer modern OpenSSH "
+                    "defaults such as chacha20-poly1305@openssh.com and "
+                    "aes256-gcm@openssh.com."
                 ),
                 [self.MOZ_REF, self.CIS_REF],
             )
@@ -1561,9 +1599,9 @@ class RuleEngine:
                 "MACs", d.value,
                 f"Weak/deprecated MAC(s) configured: {', '.join(sorted(found_weak))}.",
                 (
-                    "MD5 and plain SHA1-based MACs are cryptographically weak. "
-                    "Prefer ETM (Encrypt-then-MAC) variants: "
-                    "hmac-sha2-256-etm, hmac-sha2-512-etm, umac-128-etm."
+                    "Avoid legacy MACs and short authentication tags. Prefer "
+                    "encrypt-then-MAC options such as hmac-sha2-256-etm@openssh.com "
+                    "or hmac-sha2-512-etm@openssh.com."
                 ),
                 [self.MOZ_REF, self.CIS_REF],
             )
@@ -1592,17 +1630,11 @@ class RuleEngine:
             )
 
     def _check_signatures(self, key: str, label: str, weak: set[str]):
-        active = self._get_directive(key)
-        for d in self.parser.get_all(key):
-            if d.in_match:
-                if key == "HostKeyAlgorithms":  # Global only
-                    continue
-            elif d is not active:
-                continue
+        for d in self.parser.effective_assignments(key):
             mode, configured = _parse_algorithm_directive(d.value)
             if mode == "remove":
                 continue
-            found = _weak_algorithms(configured, weak)
+            found = {p for p in configured if any(_algorithm_matches(w, p) for w in weak)}
             if found:
                 self._add(
                     Severity.HIGH, d.key, d.value,
@@ -1619,7 +1651,7 @@ class RuleEngine:
         self._check_signatures("HostKeyAlgorithms", "host key", WEAK_HOSTKEY)
 
     def rule_44_weak_pubkey_accepted_algorithms(self):
-        # get_all folds the legacy *KeyTypes aliases into the modern names.
+        # The parser folds legacy *KeyTypes aliases into the modern names.
         self._check_signatures("PubkeyAcceptedAlgorithms", "public-key signature", WEAK_HOSTKEY)
         self._check_signatures("HostbasedAcceptedAlgorithms", "host-based signature", WEAK_HOSTKEY)
         self._check_signatures("CASignatureAlgorithms", "CA signature", WEAK_SIGNATURES)
@@ -1631,18 +1663,16 @@ class RuleEngine:
         mode, algorithms = _parse_algorithm_directive(d.value)
         if mode == "replace" and algorithms and algorithms <= CLASSICAL_KEX:
             message = "KexAlgorithms lists only classical key exchanges."
-        elif mode == "remove" and all(
-            _weak_algorithms(algorithms, {name}) for name in HYBRID_DEFAULTS
-        ):
+        elif mode == "remove" and _removes_hybrids(algorithms, self._version):
             message = "KexAlgorithms removes all known hybrid OpenSSH defaults."
         else:
             return
         self._add(
             Severity.MEDIUM, "KexAlgorithms", d.value, message,
-            "Recorded traffic may be decrypted in the future. OpenSSH 9.0+ "
-            "offers hybrid post-quantum key exchange by default. Review the "
-            "override and check sshd -T on the target. Both peers must support "
-            "a common hybrid algorithm such as mlkem768x25519-sha256.",
+            "Review the override and check sshd -T on the target. OpenSSH "
+            "has included hybrid key exchange in its defaults since 8.9 "
+            "and preferred it since 9.0. Both peers need a common hybrid "
+            "algorithm to protect recorded traffic against future quantum attacks.",
             ["https://www.openssh.org/pq.html", self.MAN_REF], at=d,
         )
 
@@ -1748,35 +1778,29 @@ class RuleEngine:
             self._add(
                 Severity.LOW,
                 "ClientAliveInterval", interval,
-                "No idle session timeout is configured.",
+                "Client keepalive probes are disabled.",
                 (
-                    "Without a ClientAliveInterval, idle authenticated sessions "
-                    "remain open indefinitely — an opportunity for an attacker "
-                    "on an unattended terminal. Set 'ClientAliveInterval 300' "
-                    "and 'ClientAliveCountMax 2' to disconnect after ~10 min."
+                    "Set ClientAliveInterval and a positive ClientAliveCountMax "
+                    "to disconnect unresponsive clients. An idle client can "
+                    "still answer probes. For inactive channels, consider "
+                    "ChannelTimeout on OpenSSH 9.2 or newer."
                 ),
-                [self.CIS_REF],
+                [self.MAN_REF],
             )
             return
 
-        # An interval alone is not enough. sshd_config(5): "Setting a zero
-        # ClientAliveCountMax disables connection termination." A config with
-        # 'ClientAliveInterval 300' and 'ClientAliveCountMax 0' looks hardened
-        # at a glance but never actually drops an idle session.
         count_max = self._int_value("ClientAliveCountMax")
         if count_max == 0:
             self._add(
                 Severity.LOW,
                 "ClientAliveCountMax", self._effective_value("ClientAliveCountMax"),
-                "ClientAliveCountMax is 0 — the idle timeout never fires.",
+                "Unanswered keepalive probes do not disconnect clients.",
                 (
-                    f"ClientAliveInterval is set to {interval}, but a zero "
-                    f"ClientAliveCountMax disables connection termination "
-                    f"entirely: sshd keeps probing and never disconnects. The "
-                    f"session timeout this pair appears to configure does not "
-                    f"exist. Set ClientAliveCountMax to 2 or 3."
+                    f"ClientAliveInterval is {interval}, but a zero "
+                    "ClientAliveCountMax disables termination after missed "
+                    "replies. Set a positive count to drop unresponsive clients."
                 ),
-                [self.CIS_REF, self.MAN_REF],
+                [self.MAN_REF],
             )
 
     def rule_54_use_dns(self):
@@ -1816,8 +1840,7 @@ class RuleEngine:
             "PasswordAuthentication": (
                 {"yes"},
                 Severity.HIGH,
-                "allows password login for matched connections, "
-                "bypassing the global 'no'",
+                "allows password login for matched connections",
             ),
             "PermitEmptyPasswords": (
                 {"yes"},
@@ -1842,7 +1865,7 @@ class RuleEngine:
         }
 
         for key, (bad_values, sev, reason) in MATCH_CHECKS.items():
-            for d in self.parser.get_all(key):
+            for d in self.parser.effective_assignments(key):
                 if not d.in_match:
                     continue
                 if d.value.lower() in bad_values:
@@ -1875,12 +1898,10 @@ class RuleEngine:
     def rule_56_duplicate_directives(self):
         """Warn about shadowed global directives.
 
-        sshd silently ignores every global occurrence of a directive beyond
-        the first.  Operators who add a 'corrected' value at the bottom of
-        the file without removing the original will end up with the wrong
-        value active — a dangerous false sense of security.
+        Identify the ignored line using the same precedence as the rule
+        that checks the effective value.
         """
-        for winner, shadowed in self.parser.get_shadowed_globals():
+        for winner, shadowed in self.parser.get_shadowed_globals(self._version):
             # The winner may live in a different file than the duplicate once
             # Include is in play, so name the file whenever they differ --
             # "the effective value is on line 3" is useless advice if line 3
@@ -1890,7 +1911,7 @@ class RuleEngine:
             else:
                 winner_loc = f"line {winner.line}"
             k = _canonical_key(winner.key)
-            if k in LAST_WINS_DIRECTIVES:
+            if _last_wins(k, self._version):
                 rule = f"sshd uses the LAST occurrence of {winner.key}."
             elif (k in MATCH_DIRECTIVES and winner.after_match_all
                   and not shadowed.after_match_all):
