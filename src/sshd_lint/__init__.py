@@ -698,7 +698,7 @@ OPENSSH_DEFAULTS: dict[str, str] = {
     "clientalivecountmax":             "3",
     "port":                            "22",
     # The four entries below document OpenSSH's compiled-in algorithm
-    # defaults for reference only. Rules 40-44 evaluate a directive ONLY when
+    # defaults for reference only. Rules 40-45 evaluate a directive ONLY when
     # it is explicitly set in the config.
     #
     # Be aware of what that means: the compiled-in "macs" list below still
@@ -758,7 +758,22 @@ WEAK_KEX = {
     "gss-group1-sha1-",
     "gss-group14-sha1-",
 }
-WEAK_HOSTKEY = {"ssh-dss", "ssh-rsa"}
+WEAK_SIGNATURES = {"ssh-dss", "ssh-rsa"}
+WEAK_HOSTKEY = WEAK_SIGNATURES | {
+    "ssh-dss-cert-v01@openssh.com", "ssh-rsa-cert-v01@openssh.com",
+}
+# Only diagnose known classical lists. Unknown future/vendor algorithms
+# could be hybrid. The removal case covers upstream defaults across versions.
+CLASSICAL_KEX = WEAK_KEX | {
+    "curve25519-sha256", "curve25519-sha256@libssh.org",
+    "ecdh-sha2-nistp256", "ecdh-sha2-nistp384", "ecdh-sha2-nistp521",
+    "diffie-hellman-group14-sha256", "diffie-hellman-group16-sha512",
+    "diffie-hellman-group18-sha512", "diffie-hellman-group-exchange-sha256",
+}
+HYBRID_DEFAULTS = {
+    "mlkem768x25519-sha256", "sntrup761x25519-sha512",
+    "sntrup761x25519-sha512@openssh.com",
+}
 
 # Ports that offer near-zero obscurity benefit for SSH: they appear in every
 # off-the-shelf scanner's SSH port list, so users often pick them thinking
@@ -1508,7 +1523,7 @@ class RuleEngine:
             )
 
     # ------------------------------------------------------------------
-    # Rules 40-43 — Cryptography
+    # Rules 40-45 — Cryptography
     # ------------------------------------------------------------------
 
     def rule_40_weak_ciphers(self):
@@ -1570,62 +1585,66 @@ class RuleEngine:
                 "KexAlgorithms", d.value,
                 f"Weak key-exchange algorithm(s): {', '.join(sorted(found_weak))}.",
                 (
-                    "DH group1 (768-bit) and group14 with SHA1 are too weak by "
-                    "modern standards and vulnerable to Logjam. Use "
-                    "curve25519 or group16/18 with SHA512."
+                    "Group1 uses a 1024-bit DH group. Avoid SHA-1 key exchange. "
+                    "Prefer modern OpenSSH defaults with hybrid key exchange."
                 ),
                 [self.MOZ_REF, self.CIS_REF],
             )
 
+    def _check_signatures(self, key: str, label: str, weak: set[str]):
+        active = self._get_directive(key)
+        for d in self.parser.get_all(key):
+            if d.in_match:
+                if key == "HostKeyAlgorithms":  # Global only
+                    continue
+            elif d is not active:
+                continue
+            mode, configured = _parse_algorithm_directive(d.value)
+            if mode == "remove":
+                continue
+            found = _weak_algorithms(configured, weak)
+            if found:
+                self._add(
+                    Severity.HIGH, d.key, d.value,
+                    f"Deprecated {label} algorithm(s): {', '.join(sorted(found))}.",
+                    "OpenSSH 8.8 disabled ssh-rsa signatures (RSA/SHA-1) by "
+                    "default. Existing RSA keys can use rsa-sha2-256 or "
+                    "rsa-sha2-512 with compatible peers. Avoid legacy DSA "
+                    "(ssh-dss) as well.",
+                    [self.MAN_REF, "https://www.openssh.org/releasenotes.html#8.8"],
+                    match_scope=d.match_condition if d.in_match else None, at=d,
+                )
+
     def rule_43_weak_host_key_algos(self):
-        d = self._get_directive("HostKeyAlgorithms")
-        if d is None:
-            return
-        mode, configured = _parse_algorithm_directive(d.value)
-        if mode == "remove":
-            return
-        found_weak = _weak_algorithms(configured, WEAK_HOSTKEY)
-        if found_weak:
-            self._add(
-                Severity.HIGH,
-                "HostKeyAlgorithms", d.value,
-                f"Deprecated host key algorithm(s): {', '.join(sorted(found_weak))}.",
-                (
-                    "DSA (ssh-dss) is 1024-bit and broken. "
-                    "ssh-rsa with SHA1 is deprecated since OpenSSH 8.8. "
-                    "Use ssh-ed25519 or rsa-sha2-512 / rsa-sha2-256."
-                ),
-                [self.MOZ_REF, "OpenSSH Release Notes (8.8)"],
-            )
+        self._check_signatures("HostKeyAlgorithms", "host key", WEAK_HOSTKEY)
 
     def rule_44_weak_pubkey_accepted_algorithms(self):
-        # Called PubkeyAcceptedKeyTypes before OpenSSH 8.5. Both spellings are
-        # still accepted, and configs on long-lived servers commonly use the
-        # old one -- checking only the modern name missed them silently.
-        key, d = self._get_directive_any(
-            "PubkeyAcceptedAlgorithms",
-            "PubkeyAcceptedKeyTypes",
-        )
+        # get_all folds the legacy *KeyTypes aliases into the modern names.
+        self._check_signatures("PubkeyAcceptedAlgorithms", "public-key signature", WEAK_HOSTKEY)
+        self._check_signatures("HostbasedAcceptedAlgorithms", "host-based signature", WEAK_HOSTKEY)
+        self._check_signatures("CASignatureAlgorithms", "CA signature", WEAK_SIGNATURES)
+
+    def rule_45_post_quantum_kex(self):
+        d = self._get_directive("KexAlgorithms")
         if d is None:
             return
-        mode, configured = _parse_algorithm_directive(d.value)
-        if mode == "remove":
+        mode, algorithms = _parse_algorithm_directive(d.value)
+        if mode == "replace" and algorithms and algorithms <= CLASSICAL_KEX:
+            message = "KexAlgorithms lists only classical key exchanges."
+        elif mode == "remove" and all(
+            _weak_algorithms(algorithms, {name}) for name in HYBRID_DEFAULTS
+        ):
+            message = "KexAlgorithms removes all known hybrid OpenSSH defaults."
+        else:
             return
-        found_weak = _weak_algorithms(configured, WEAK_HOSTKEY)
-        if found_weak:
-            self._add(
-                Severity.HIGH,
-                key, d.value,
-                f"Deprecated public-key signature algorithm(s): {', '.join(sorted(found_weak))}.",
-                (
-                    "Governs which client key algorithms sshd accepts for "
-                    "user authentication. ssh-rsa (SHA-1 based) has been "
-                    "deprecated since OpenSSH 8.8, and ssh-dss (1024-bit "
-                    "DSA) is broken. Use ssh-ed25519 or rsa-sha2-512/256."
-                ),
-                [self.MOZ_REF, "OpenSSH Release Notes (8.8)"],
-                at=d,
-            )
+        self._add(
+            Severity.MEDIUM, "KexAlgorithms", d.value, message,
+            "Recorded traffic may be decrypted in the future. OpenSSH 9.0+ "
+            "offers hybrid post-quantum key exchange by default. Review the "
+            "override and check sshd -T on the target. Both peers must support "
+            "a common hybrid algorithm such as mlkem768x25519-sha256.",
+            ["https://www.openssh.org/pq.html", self.MAN_REF], at=d,
+        )
 
     # ------------------------------------------------------------------
     # Rules 50-54 — Miscellaneous

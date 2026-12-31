@@ -30,10 +30,15 @@ sshd-lint ./sshd_config --format json > report.json
 - **Authentication and access** — root login, password authentication,
   login attempts and user or group restrictions.
 - **Forwarding** — port forwarding, agent forwarding, X11 and tunnels.
-- **Cryptography** — explicitly configured ciphers, MACs and key exchange algorithms.
+- **Cryptography** — explicit ciphers, MACs, key exchange and signature algorithms.
 - **Logging and sessions** — log levels, idle timeouts and session limits.
 - **Configuration errors** — unreadable includes, unrecognized values and
   duplicate settings that sshd would ignore.
+
+A classical-only `KexAlgorithms` list or removal of all known hybrid defaults
+triggers MEDIUM. The linter cannot tell what a client actually negotiated.
+Enabling `ssh-rsa` signatures (RSA/SHA-1) triggers HIGH. Existing RSA keys
+can still use `rsa-sha2-256` or `rsa-sha2-512`.
 
 ## Reading a finding
 
